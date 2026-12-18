@@ -1,0 +1,122 @@
+name: Release
+
+# 任意のタイミングで手動実行し、前回のリリース以降にデプロイした変更をまとめて 1 つの Release にする。
+# semantic-release が main のコミットメッセージからバージョンを決め、main の先頭にタグ（vX.Y.Z）と GitHub Release を作る。
+# デプロイ（deploy.yml）はタグも Release も作らない。
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+# 同時に 2 つ走ると同じバージョンを作ろうとして片方が失敗するため、1 つずつ実行する
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+# with の値なので Dependabot では更新されない。上げるときは手で書き換える
+env:
+  SEMANTIC_RELEASE_VERSION: 25.0.9
+  CONVENTIONALCOMMITS_VERSION: 10.4.1
+
+jobs:
+  # main の先頭がデプロイ済みかを確かめる。semantic-release はブランチの先頭にしかタグを付けられないため、
+  # まだデプロイしていない（承認待ち・却下・失敗）コミットが先頭にあるとそれを含めてリリースしてしまう
+  check_deployed:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      sha: ${{ steps.head.outputs.sha }}
+    steps:
+      - name: Require main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Release は main から実行してください（実行元: ${GITHUB_REF}）"
+          exit 1
+
+      - name: Resolve main head
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha="$(gh api "repos/${GH_REPO}/commits/main" --jq .sha)"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "main の先頭: ${sha}"
+
+      - name: Check Deploy result for main head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ steps.head.outputs.sha }}
+        run: |
+          # このコミットに対する Deploy の実行（push・手動実行・Re-run を含む）。新しい順
+          runs="$(gh run list --workflow deploy.yml --commit "$SHA" --limit 20 \
+            --json databaseId,status,conclusion,event,url)"
+          echo "$runs" | jq .
+
+          # 最新の実行だけで判定する（今のインフラの状態を表すのは最後の実行のため）。
+          # 前に成功していても、後の手動実行が失敗・承認待ちならリリースしない
+          if [ "$(echo "$runs" | jq length)" -eq 0 ]; then
+            echo "::error::このコミット (${SHA}) に対する Deploy の実行がありません"
+            exit 1
+          fi
+
+          status="$(echo "$runs" | jq -r '.[0].status')"
+          conclusion="$(echo "$runs" | jq -r '.[0].conclusion // ""')"
+          url="$(echo "$runs" | jq -r '.[0].url')"
+
+          if [ "$status" != "completed" ]; then
+            # queued / in_progress / waiting（承認待ち）など
+            echo "::error::Deploy がまだ終わっていません（status: ${status}）: ${url}"
+            exit 1
+          fi
+
+          case "$conclusion" in
+            # apply の成功、または変更がなく apply をスキップした場合
+            success) echo "デプロイ済みです: ${url}" ;;
+            # failure（承認の却下を含む）/ cancelled / skipped（DEPLOY_ENABLED が true でない）など
+            *)
+              echo "::error::Deploy が成功していません（conclusion: ${conclusion}）: ${url}"
+              exit 1
+              ;;
+          esac
+
+  release:
+    needs: check_deployed
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      # 確認したコミットそのものをチェックアウトする。確認の後に main が進んでいると
+      # semantic-release はローカルが古いと判断してリリースを見送る（次の実行でまとめてリリースされる）
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check_deployed.outputs.sha }}
+          fetch-depth: 0
+
+      - uses: cycjimmy/semantic-release-action@d9bf53a078bd2f86aaffaec796dbb3d28f1b6f34 # v8.1.3
+        id: semantic
+        with:
+          semantic_version: ${{ env.SEMANTIC_RELEASE_VERSION }}
+          extra_plugins: |
+            conventional-changelog-conventionalcommits@${{ env.CONVENTIONALCOMMITS_VERSION }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Summary
+        env:
+          PUBLISHED: ${{ steps.semantic.outputs.new_release_published }}
+          VERSION: ${{ steps.semantic.outputs.new_release_version }}
+        run: |
+          if [ "$PUBLISHED" = "true" ]; then
+            echo "v${VERSION} をリリースしました" >> "$GITHUB_STEP_SUMMARY"
+          else
+            # feat: / fix: などがない、または確認の後に main が進んだ
+            echo "リリースはありません（前回のリリース以降にリリース対象のコミットがない、または実行中に main が進んだ）" >> "$GITHUB_STEP_SUMMARY"
+          fi

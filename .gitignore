@@ -10,6 +10,9 @@ __pycache__/
 *.tfvars
 backend.hcl
 crash.log
+# plan files contain state data
+tfplan
+*.tfplan
 
 # Build output
 build/
