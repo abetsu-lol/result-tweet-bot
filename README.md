@@ -21,7 +21,8 @@ scripts/
   build_font.py        画像用の日本語フォント（使う文字だけに絞ったもの）を作る
 secrets.example/  set_secrets.sh で使う、値を記入するファイルのテンプレート
 tests/            テスト（pytest）
-.github/workflows/deploy.yml      main への push で terraform/environments/prod を apply し、成功したらタグと Release を作る
+.github/workflows/deploy.yml      main への push で terraform/environments/prod を apply する
+.github/workflows/release.yml     手動実行で、デプロイ済みの main の先頭にタグと Release を作る
 .github/workflows/pre_deploy.yml  main 向けの Pull Request でテストと Terraform の fmt / validate / plan を実行
 .releaserc.json                   semantic-release の設定（リリースとバージョン）
 ```
@@ -124,13 +125,13 @@ plan は実行のジョブのサマリー（`plan` ジョブ）に表示され�
 初回のアプリのリソース作成も CI で行われます（Actions タブの Deploy から手動実行も可能。[手動実行](#手動実行)）。
 ソースが変わると GCS 上のオブジェクト名（内容ハッシュ）が変わり、関数が再デプロイされます。
 `environments/prod` の変更も同様に push で反映し、ローカルからの plan / apply は行いません。
-デプロイが成功すると、そのコミットにバージョンのタグが付きます（[リリースとバージョン](#リリースとバージョン)）。
+デプロイではタグも Release も作りません。何回かデプロイした後に Release を手動実行して、まとめてリリースします（[リリースとバージョン](#リリースとバージョン)）。
 
 ## 手動実行
 
 Actions タブの Deploy（`workflow_dispatch`）から、その時点の `main` の先頭を push と同じ手順でデプロイできます。
 デプロイできるのは `main` から実行したときだけです。
-他のブランチやタグから実行すると、`plan` ジョブが GCP の認証で WIF に拒否されて失敗し、`apply` と `release` はスキップされます（Secrets は渡らず、タグも付かない）。
+他のブランチやタグから実行すると、`plan` ジョブが GCP の認証で WIF に拒否されて失敗し、`apply` はスキップされます（Secrets は渡らない）。
 `apply` ジョブは Environment `prod` のブランチ制限でも拒否されるため、plan が通っても `main` 以外からは apply されません。
 手動実行は実行元に選んだブランチやタグにある `deploy.yml` で動くため、ワークフローを書き換えたブランチからでも同じです（GCP 側でも WIF が `main` 以外を拒否する。[セキュリティ](#セキュリティ)）。
 
@@ -143,13 +144,14 @@ Actions タブの Deploy（`workflow_dispatch`）から、その時点の `main`
 | Secret の値の更新 | 番号を上げる PR（[Secret の登録と更新](#secret-の登録と更新)）。手動実行しても新しいバージョンは書き込まれない |
 | 以前のバージョンに戻す | revert のコミットを `main` に push する。タグからの手動実行は失敗する（上記） |
 
-- 承認を待っている実行も `concurrency` グループを使い続けるため、承認待ちを放置すると後の実行が進みません。承認するか、却下（Reject）してください。却下した実行は apply も release も行われません。
+- 承認を待っている実行も `concurrency` グループを使い続けるため、承認待ちを放置すると後の実行が進みません。承認するか、却下（Reject）してください。却下した実行は apply されず、Release の実行でも未デプロイとして扱われます。
 - push による実行と同じ `concurrency` グループで動きます。実行中のデプロイがあれば終わるまで待ちますが、待てるのは 1 件だけで、さらに次の実行が入ると先に待っていたほうはキャンセルされます。後の実行が `main` からなら最新の `main` を含むため変更は漏れませんが、`main` 以外からの実行が入ると、待っていた `main` の実行がキャンセルされたまま、次の push か手動実行までデプロイされません。
-- 前回のリリース以降にリリース対象のコミット（`feat:` / `fix:` など。[リリースとバージョン](#リリースとバージョン)）がなければ `terraform apply` だけが行われ、リリースは作られません。前回のデプロイが失敗してリリースされていないコミットがあれば、まとめてリリースされます。
 
 ## リリースとバージョン
 
-[semantic-release](https://semantic-release.gitbook.io/) が `main` のコミットメッセージからバージョンを決め、デプロイしたコミットにタグ（`vX.Y.Z`）と GitHub Release を作ります。
+[semantic-release](https://semantic-release.gitbook.io/) が `main` のコミットメッセージからバージョンを決め、タグ（`vX.Y.Z`）と GitHub Release を作ります。
+デプロイのたびにはリリースせず、何回かデプロイした後、任意のタイミングで Actions タブの Release（`release.yml`、`workflow_dispatch`）を `main` から実行します。
+前回のリリース以降のコミットが 1 つの Release にまとまります。
 
 | コミットの種類（[Conventional Commits](https://www.conventionalcommits.org/ja/)） | バージョン |
 | --- | --- |
@@ -160,17 +162,15 @@ Actions タブの Deploy（`workflow_dispatch`）から、その時点の `main`
 
 - Pull Request は squash merge するため、**PR のタイトル**（コミットが 1 つの PR ではそのコミットのメッセージ）を上の形式にします。
 - 最初のリリースは `v1.0.0` です。
-- `deploy.yml` は次の 4 つのジョブで動きます。デプロイに失敗した（または承認されなかった）コミットにはタグが付きません。
+- `release.yml` は次の 2 つのジョブで動きます。
 
   | ジョブ | 内容 |
   | --- | --- |
-  | `version` | 次のバージョンを計算する（dry-run。タグは作らない） |
-  | `plan` | `version` が成功し、`DEPLOY_ENABLED` が `true` のときにデプロイ用サービスアカウントで `terraform plan` し、plan をジョブのサマリーに表示する（Secrets はダミー値） |
-  | `apply` | plan に変更があり、Environment `prod` の Required reviewers が承認したら、その plan ファイルを `terraform apply` する（`main` 以外からの実行は Environment `prod` に拒否される） |
-  | `release` | `apply` が成功したとき（または変更がなく `apply` をスキップしたとき）に、そのコミットにタグと Release を作り、`version` で計算したバージョンと一致するかを確認する |
+  | `check_deployed` | `main` の先頭のコミットに対する Deploy の実行結果を確認し、デプロイ済みでなければ失敗する（承認待ち・却下・失敗のコミットはリリースしない） |
+  | `release` | 確認したコミットにタグと Release を作る。リリース対象のコミットがなければ何もしない |
 
-- 実行中に `main` へ次の push が入ると、`release` はリリースを見送り（警告のみ）、次の実行がまとめてリリースします。
-- 設定は `.releaserc.json` にあります。semantic-release と conventionalcommits プリセットのバージョンは `deploy.yml` の `env` で固定しています。Dependabot では更新されないため、手で上げます。
+- semantic-release はブランチの先頭にしかタグを付けられないため、`main` の先頭のデプロイが終わってから実行します。実行中に `main` が進んだ場合はリリースを見送り、次の実行でまとめてリリースします。
+- 設定は `.releaserc.json` にあります。semantic-release と conventionalcommits プリセットのバージョンは `release.yml` の `env` で固定しています。Dependabot では更新されないため、手で上げます。
 
 ## Secret の登録と更新
 
@@ -232,7 +232,7 @@ Riot の Development キーは 24 時間で失効するため、Development キ�
   - Pull Request（`pull_request` イベント）の実行が使えるのは、`terraform plan` 用の読み取り専用サービスアカウント（`roles/viewer` と tfstate 用バケットの読み取りのみ）だけです。WIF 側ではマージ先のブランチを制限しておらず、`main` 向けに限っているのはワークフロー（`pre_deploy.yml`）のトリガーです。
   - fork からの Pull Request には GitHub が OIDC トークンを発行しないため認証できません。`pull_request_target` も拒否します。
 - ワークフローは `pull_request` では実行せず、Environment `prod` は `main` ブランチからのみ使用できます。
-- `deploy.yml` で OIDC トークンを取得できる（`id-token: write`）のは `plan` と `apply` のジョブだけです。npm のパッケージを実行時にインストールする `version` / `release`（semantic-release）では取得できないため、その依存が乗っ取られても GCP には届きません。
+- OIDC トークンを取得できる（`id-token: write`）のは `deploy.yml` の `plan` と `apply` のジョブだけです。npm のパッケージを実行時にインストールする `release.yml`（semantic-release）は別のワークフローで、GCP の認証もしないため、その依存が乗っ取られても GCP には届きません。
 - 本物の Secrets を使えるのは、Environment `prod` の `apply` ジョブだけです（`plan` はダミー値）。Required reviewers を設定すると、apply と Secrets の利用は承認後に限られます。
   ただし、WIF のデプロイ用サービスアカウントの条件はブランチ（`main`）だけで Environment を見ていないため、承認は「`main` のワークフローがデプロイ用サービスアカウントを使うこと」自体は止めません（`plan` ジョブも承認なしで使う）。
 - デプロイ用サービスアカウントのロールは `roles/editor` と `roles/pubsub.admin`（Cloud Scheduler が topic に publish するための権限付与に必要）のみです。プロジェクトの IAM や WIF は変更できません。
