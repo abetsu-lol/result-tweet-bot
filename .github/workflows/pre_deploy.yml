@@ -62,6 +62,7 @@ jobs:
       working-directory: terraform/
       run: terraform fmt -check -recursive
 
+    # validate needs no credentials, so it runs before authentication (fork PRs, which cannot authenticate, still get it)
     - name: Validate Environment prod
       working-directory: terraform/environments/prod
       run: |
@@ -96,6 +97,7 @@ jobs:
         TF_VAR_x_app_credentials: '{"consumer_key":"dummy","consumer_secret":"dummy"}'
         TF_VAR_accounts: '[]'
       # -lock=false: the plan service account is read-only and cannot take the state lock
+      # -reconfigure: the validate step above initialized this directory without a backend
       run: |
         terraform init -reconfigure -input=false \
           -backend-config="bucket=$TF_STATE_BUCKET" \
@@ -103,18 +105,17 @@ jobs:
         terraform plan -lock=false -input=false -no-color -out=tfplan \
           -var="project=$GCP_PROJECT_ID" \
           -var="region=$GCP_REGION"
+        # tfplan is binary, so it is converted to text for the PR comment
+        terraform show -no-color tfplan > plan.txt
 
-    # Keeps one comment per PR up to date (edits the bot's last comment instead of adding a new one on every push).
+    # The plan goes in a code block so Markdown does not turn "# resource" into headings and "+ ..." into lists.
     # GitHub rejects comments over 65536 characters, so the plan is cut off before that.
-    - name: Comment plan on PR
+    - name: Build plan comment
       working-directory: terraform/environments/prod
       env:
-        GH_TOKEN: ${{ github.token }}
-        GH_REPO: ${{ github.repository }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       run: |
-        terraform show -no-color tfplan > plan.txt
         {
           echo "## Terraform plan (environments/prod)"
           echo
@@ -127,12 +128,19 @@ jobs:
           echo
           echo '```'
           head -c 60000 plan.txt
+          echo
           echo '```'
           if [ "$(wc -c < plan.txt)" -gt 60000 ]; then
             echo
-            echo "The plan was truncated. See the full output in the workflow log: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "The plan was truncated. See the full output in the workflow log: ${RUN_URL}"
           fi
           echo
           echo '</details>'
         } > comment.md
-        gh pr comment "$PR_NUMBER" --body-file comment.md --edit-last --create-if-none
+
+    # Keeps one comment per PR up to date: the action finds its own comment by the header and updates it
+    - name: Comment plan on PR
+      uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # v3.0.5
+      with:
+        header: terraform-plan-environments-prod
+        path: terraform/environments/prod/comment.md
