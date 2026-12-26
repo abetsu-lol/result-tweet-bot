@@ -66,7 +66,7 @@ module "secret_versions" {
   versions = {
     "riot-api-key"      = 2
     "x-app-credentials" = 2
-    "accounts"          = 2
+    "accounts"          = 3
   }
   values = {
     "riot-api-key"      = var.riot_api_key
